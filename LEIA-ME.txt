@@ -1,0 +1,23 @@
+SERVIDOR DE LICENÇAS - CARTELA DA SORTE (só seu, um para todos)
+==============================================================
+Mesma lógica do Lux Bingo: 7 dias de teste + mensalidade via Pix.
+
+RAILWAY
+-------
+1. Projeto novo + New -> Database -> PostgreSQL.
+2. Variables:
+     DATABASE_URL        = ${{Postgres.DATABASE_URL}}
+     ADMIN_SENHA         = (sua senha de administrador)
+     MP_TOKEN_ASSINATURA = (seu Access Token do Mercado Pago, para Pix automático)
+     PIX_ASSINATURA_CHAVE= (sua chave Pix, para quem preferir pagar direto)
+     VALOR_ASSINATURA    = 49.90
+3. Generate Domain e coloque esse endereço no LICENCA_URL do App.tsx.
+
+PAINEL
+------
+https://SEU-DOMINIO/admin?senha=SUA_SENHA
+Lista quem instalou e tem botão "+30 dias" para liberar na mão
+(quando o cliente pagar direto na sua chave).
+
+Mudar valor, dias de teste etc. (exemplo com curl, um comando):
+curl -X POST https://SEU-DOMINIO/admin/config -H "x-senha: SUA_SENHA" -H "Content-Type: application/json" -d "{\"valor\":59.90,\"trialMinutos\":10080,\"whatsapp\":\"37999999999\"}"
