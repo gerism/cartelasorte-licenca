@@ -49,8 +49,11 @@ const salvarCfg = () => q(`INSERT INTO config VALUES('licenca',$1) ON CONFLICT (
 
 async function status(installId, extra = {}) {
   let lic = (await q(`SELECT * FROM licencas WHERE install_id=$1`, [installId])).rows[0];
-  if (!lic) lic = (await q(`INSERT INTO licencas(install_id, nome, servidor) VALUES($1,$2,$3) RETURNING *`, [installId, extra.nome || null, extra.servidor || null])).rows[0];
-  else q(`UPDATE licencas SET visto_em=now(), servidor=COALESCE($2,servidor), nome=COALESCE($3,nome) WHERE install_id=$1`, [installId, extra.servidor || null, extra.nome || null]).catch(() => {});
+  if (!lic) {
+    if (installId.startsWith('u:')) return { liberado: false, emTrial: false, minutosTrialRestantes: 0, assinaturaAtiva: false, pagoAte: null, minutosAssinaturaRestantes: 0, valorAssinatura: CFG.valor, chavePixAssinatura: CFG.chavePix, whatsapp: CFG.whatsapp, pixAutomatico: !!CFG.mpToken, semConta: true };
+    lic = (await q(`INSERT INTO licencas(install_id, nome, servidor) VALUES($1,$2,$3) RETURNING *`, [installId, extra.nome || null, extra.servidor || null])).rows[0];
+  } else if (!installId.startsWith('u:')) q(`UPDATE licencas SET visto_em=now(), servidor=COALESCE($2,servidor), nome=COALESCE($3,nome) WHERE install_id=$1`, [installId, extra.servidor || null, extra.nome || null]).catch(() => {});
+  else q(`UPDATE licencas SET visto_em=now() WHERE install_id=$1`, [installId]).catch(() => {});
   const agora = Date.now();
   const trialFim = new Date(lic.instalado).getTime() + CFG.trialMinutos * 60000;
   const emTrial = agora < trialFim;
@@ -89,6 +92,17 @@ async function conferirPagamento(id) {
 }
 
 app.get('/', (_, res) => res.send('Licenças Cartela da Sorte ✅'));
+
+// app ADM: descobre o servidor do usuário (cadastrado por você no /admin)
+const chaveConta = (u) => 'u:' + String(u || '').trim().toLowerCase();
+app.get('/conta/:usuario', async (req, res) => {
+  try {
+    const r = (await q(`SELECT servidor FROM licencas WHERE install_id=$1`, [chaveConta(req.params.usuario)])).rows[0];
+    if (!r || !r.servidor) return res.json({ ok: false, erro: 'Usuário não encontrado' });
+    q(`UPDATE licencas SET visto_em=now() WHERE install_id=$1`, [chaveConta(req.params.usuario)]).catch(() => {});
+    res.json({ ok: true, servidor: r.servidor });
+  } catch (e) { res.json({ ok: false, erro: e.message }); }
+});
 
 app.get('/licenca/:installId', async (req, res) => {
   try { res.json({ ok: true, ...(await status(req.params.installId, { servidor: req.query.servidor, nome: req.query.nome })) }); }
@@ -144,6 +158,19 @@ app.post('/admin/liberar/:installId', adm, async (req, res) => {
   const ate = await liberar(req.params.installId, dias * 1440);
   res.json({ ok: true, pagoAte: ate });
 });
+app.post('/admin/contas', adm, async (req, res) => {
+  const usuario = String(req.body?.usuario || '').trim().toLowerCase();
+  let servidor = String(req.body?.servidor || '').trim().replace(/\/+$/, '');
+  if (!/^[a-z0-9._-]{3,30}$/.test(usuario)) return res.json({ ok: false, erro: 'Usuário: 3 a 30 letras/números, sem espaço' });
+  if (!servidor) return res.json({ ok: false, erro: 'Informe o servidor' });
+  if (!/^https?:\/\//.test(servidor)) servidor = 'https://' + servidor;
+  await q(`INSERT INTO licencas(install_id, nome, servidor) VALUES($1,$2,$3) ON CONFLICT (install_id) DO UPDATE SET servidor=$3, nome=COALESCE($2,licencas.nome)`, [chaveConta(usuario), req.body?.nome || null, servidor]);
+  res.json({ ok: true });
+});
+app.post('/admin/contas/:usuario/apagar', adm, async (req, res) => {
+  await q(`DELETE FROM licencas WHERE install_id=$1`, [chaveConta(req.params.usuario)]);
+  res.json({ ok: true });
+});
 app.post('/admin/bloquear/:installId', adm, async (req, res) => {
   await q(`UPDATE licencas SET pago_ate=now(), instalado=now() - interval '3650 days' WHERE install_id=$1`, [req.params.installId]);
   res.json({ ok: true });
@@ -151,14 +178,29 @@ app.post('/admin/bloquear/:installId', adm, async (req, res) => {
 // painel simples no navegador: /admin?senha=SUA_SENHA
 app.get('/admin', async (req, res) => {
   if (!SENHA || req.query.senha !== SENHA) return res.status(401).send('Não autorizado');
-  const r = await q(`SELECT * FROM licencas ORDER BY visto_em DESC LIMIT 500`);
+  const r = await q(`SELECT * FROM licencas WHERE install_id LIKE 'u:%' ORDER BY instalado DESC LIMIT 500`);
   const f = (d) => (d ? new Date(d).toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' }) : '-');
-  res.send(`<!doctype html><meta name="viewport" content="width=device-width"><title>Licenças</title>
-  <style>body{font-family:sans-serif;background:#0b1650;color:#fff;padding:10px}table{border-collapse:collapse;width:100%;font-size:13px}td,th{border:1px solid #345;padding:6px}button{padding:6px 10px}</style>
-  <h2>Licenças (${r.rows.length})</h2><table><tr><th>Install ID</th><th>Servidor</th><th>Instalado</th><th>Pago até</th><th>Visto</th><th></th></tr>
-  ${r.rows.map((l) => `<tr><td>${l.install_id}</td><td>${l.servidor || ''}</td><td>${f(l.instalado)}</td><td>${f(l.pago_ate)}</td><td>${f(l.visto_em)}</td>
-  <td><button onclick="lib('${l.install_id}')">+30 dias</button></td></tr>`).join('')}</table>
-  <script>function lib(id){fetch('/admin/liberar/'+id,{method:'POST',headers:{'Content-Type':'application/json','x-senha':${JSON.stringify(req.query.senha)}},body:'{"dias":30}'}).then(()=>location.reload())}</script>`);
+  const agora = Date.now();
+  const sit = (l) => {
+    if (l.pago_ate && new Date(l.pago_ate).getTime() > agora) return '✅ pago até ' + f(l.pago_ate);
+    const fim = new Date(l.instalado).getTime() + CFG.trialMinutos * 60000;
+    return fim > agora ? '⏳ teste até ' + f(fim) : '🔒 bloqueado';
+  };
+  res.send(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Contas</title>
+  <style>body{font-family:sans-serif;background:#0b1650;color:#fff;padding:10px;max-width:900px;margin:auto}table{border-collapse:collapse;width:100%;font-size:13px}td,th{border:1px solid #345;padding:6px}
+  button{padding:7px 10px;border:0;border-radius:6px;background:#1f5bff;color:#fff;font-weight:bold}input{padding:9px;border-radius:6px;border:1px solid #456;width:100%;margin:4px 0 8px;box-sizing:border-box}
+  .card{background:#13226e;padding:12px;border-radius:10px;margin-bottom:14px}.v{background:#c3101f}</style>
+  <h2>Contas de ADM (${r.rows.length})</h2>
+  <div class="card"><b>Cadastrar comprador</b>
+  <input id="u" placeholder="usuário (ex: radiocarinho)"><input id="n" placeholder="nome (opcional)"><input id="s" placeholder="servidor (ex: cartelasorte-server-production.up.railway.app)">
+  <button onclick="cad()">Salvar</button><p style="font-size:12px;opacity:.8">A senha do ADM é a variável ADM_SENHA do servidor dele no Railway.</p></div>
+  <table><tr><th>Usuário</th><th>Nome</th><th>Servidor</th><th>Situação</th><th>Último acesso</th><th></th></tr>
+  ${r.rows.map((l) => { const u = l.install_id.slice(2); return `<tr><td><b>${u}</b></td><td>${l.nome || ''}</td><td>${l.servidor || ''}</td><td>${sit(l)}</td><td>${f(l.visto_em)}</td>
+  <td><button onclick="lib('${u}')">+30 dias</button> <button class="v" onclick="del('${u}')">Apagar</button></td></tr>`; }).join('')}</table>
+  <script>var S=${JSON.stringify(req.query.senha)};function p(u,b){return fetch(u,{method:'POST',headers:{'Content-Type':'application/json','x-senha':S},body:JSON.stringify(b||{})}).then(r=>r.json())}
+  function cad(){p('/admin/contas',{usuario:u.value,nome:n.value,servidor:s.value}).then(d=>d.ok?location.reload():alert(d.erro))}
+  function lib(x){p('/admin/liberar/u:'+x,{dias:30}).then(()=>location.reload())}
+  function del(x){if(confirm('Apagar a conta '+x+'?'))p('/admin/contas/'+x+'/apagar').then(()=>location.reload())}</script>`);
 });
 
 (async () => {
